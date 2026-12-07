@@ -15,6 +15,10 @@
  * remaining arguments with the escaping MSYS2 decodes losslessly. The command
  * string survives MSYS=noglob as well; the other arguments need it unset.
  *
+ * Calls go to Git's launcher, bin\bash.exe, which sets up the environment and starts the real bash in
+ * usr\bin. When GITBASH_SHIM_TARGET names that real bash instead, the shim sets up the same environment
+ * itself, which saves starting one program per command.
+ *
  * Build: gcc -O2 -s -static -municode -o bash.exe gitbash-shim.c -lshell32 -ladvapi32
  * Test:  node test.mjs bash.exe
  * The file must stay named bash.exe: OpenCode and Claude Code both recognise
@@ -26,6 +30,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <wchar.h>
 
 /* Longest path Windows accepts, in characters including the terminator. */
@@ -34,11 +39,12 @@
 static const wchar_t SCRIPT_VAR[] = L"GITBASH_SHIM_SCRIPT";
 static const wchar_t TARGET_VAR[] = L"GITBASH_SHIM_TARGET";
 /*
- * Replaces the -c command string; un-exporting keeps the script out of the environment of its children.
+ * Replaces the -c command string. Bash expands the variable before eval runs it, so the command arrives
+ * whole but no longer finds the variable, and neither do the programs it starts.
  * Written to the command line as is: single quotes and no backslash decode the same with and without
  * MSYS=noglob, so commands still run correctly when that setting is around.
  */
-static const wchar_t RUNNER[] = L"'declare +x GITBASH_SHIM_SCRIPT; eval \"$GITBASH_SHIM_SCRIPT\"'";
+static const wchar_t RUNNER[] = L"'eval \"unset GITBASH_SHIM_SCRIPT; $GITBASH_SHIM_SCRIPT\"'";
 
 /* Writes UTF-8, which is what the callers read; the C runtime would drop non-ASCII path characters. */
 static int die(const wchar_t *format, ...) {
@@ -78,6 +84,31 @@ static wchar_t *env(const wchar_t *name) {
   if (length && length < size) return value;
   free(value);
   return NULL;
+}
+
+/* The variable's value, empty when it is set to nothing, NULL when unset; Git's launcher tells these apart. */
+static wchar_t *variable(const wchar_t *name) {
+  DWORD size = GetEnvironmentVariableW(name, NULL, 0);
+  if (!size) return NULL;
+  wchar_t *value = alloc(size * sizeof *value);
+  value[0] = 0;
+  GetEnvironmentVariableW(name, value, size);
+  return value;
+}
+
+/* The strings up to the terminating NULL, one after another. */
+static wchar_t *concat(const wchar_t *first, ...) {
+  va_list args;
+  size_t length = 0;
+  va_start(args, first);
+  for (const wchar_t *part = first; part; part = va_arg(args, const wchar_t *)) length += wcslen(part);
+  va_end(args);
+  wchar_t *result = alloc((length + 1) * sizeof *result), *out = result;
+  va_start(args, first);
+  for (const wchar_t *part = first; part; part = va_arg(args, const wchar_t *)) out = wcscpy(out, part) + wcslen(part);
+  va_end(args);
+  *out = 0;
+  return result;
 }
 
 static int is_separator(wchar_t c) {
@@ -133,14 +164,28 @@ static int has_file(const wchar_t *dir, const wchar_t *tail) {
   return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+/* Whether root's folder bin holds Git's programs; one left behind by another Git version has no git.exe. */
+static int has_git(const wchar_t *root, const wchar_t *bin) {
+  wchar_t *dir = join(root, bin);
+  int found = has_file(dir, L"\\git.exe");
+  free(dir);
+  return found;
+}
+
+/*
+ * These files tell Git for Windows apart from Cygwin and a plain MSYS2, whose bash.exe would otherwise be
+ * picked up silently.
+ */
+static int is_git_for_windows(const wchar_t *root) {
+  return root && is_absolute(root) && has_file(root, L"\\git-bash.exe") && has_file(root, L"\\usr\\bin\\msys-2.0.dll");
+}
+
 /*
  * root's bin\bash.exe when root is a Git for Windows installation, otherwise NULL. bin\bash.exe is the
- * launcher that sets MSYSTEM and PATH. The two other files tell Git for Windows apart from Cygwin and a
- * plain MSYS2, whose bash.exe would otherwise be picked up silently.
+ * launcher that sets up the environment and starts usr\bin\bash.exe.
  */
 static wchar_t *git_bash(const wchar_t *root, const BY_HANDLE_FILE_INFORMATION *self) {
-  if (!root || !is_absolute(root)) return NULL;
-  if (!has_file(root, L"\\git-bash.exe") || !has_file(root, L"\\usr\\bin\\msys-2.0.dll")) return NULL;
+  if (!is_git_for_windows(root)) return NULL;
   wchar_t *bash = join(root, L"\\bin\\bash.exe");
   BY_HANDLE_FILE_INFORMATION id;
   if (file_id(bash, &id) && !same_file(&id, self)) return bash;
@@ -197,7 +242,136 @@ static wchar_t *git_bash_below(const wchar_t *variable, const wchar_t *tail, con
   return bash;
 }
 
-/* The Git Bash launcher every call is forwarded to. Exits with a message when there is none. */
+/*
+ * The path with links and short names resolved and without the \\?\ prefix, which is how Git's launcher
+ * sees its own location; NULL when it cannot be read.
+ */
+static wchar_t *final_path(const wchar_t *path) {
+  DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  HANDLE file = CreateFileW(path, 0, share, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) return NULL;
+  wchar_t *final = alloc(PATH_CHARS * sizeof *final);
+  DWORD length = GetFinalPathNameByHandleW(file, final, PATH_CHARS, VOLUME_NAME_DOS);
+  CloseHandle(file);
+  if (!length || length >= PATH_CHARS) {
+    free(final);
+    return NULL;
+  }
+  /* \\?\UNC\server\share becomes \\server\share. */
+  if (wcsncmp(final, L"\\\\?\\UNC\\", 8) == 0) wmemmove(final + 2, final + 8, length - 7);
+  else if (wcsncmp(final, L"\\\\?\\", 4) == 0) wmemmove(final, final + 4, length - 3);
+  return final;
+}
+
+/*
+ * Sets HOME when it is unset, as Git's launcher does: to HOMEDRIVE and HOMEPATH when they name a folder
+ * other than system32, else to USERPROFILE.
+ */
+static void set_home(void) {
+  if (GetEnvironmentVariableW(L"HOME", NULL, 0)) return;
+  wchar_t *home = NULL, *home_path = variable(L"HOMEPATH");
+  if (home_path) {
+    wchar_t *drive = variable(L"HOMEDRIVE"), system[MAX_PATH];
+    home = concat(drive ? drive : L"", home_path, NULL);
+    UINT length = GetSystemDirectoryW(system, MAX_PATH);
+    int is_system = length && length < MAX_PATH && _wcsicmp(system, home) == 0;
+    DWORD attributes = is_system ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(home);
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      free(home);
+      home = NULL;
+    }
+    free(drive);
+    free(home_path);
+  }
+  if (!home) home = variable(L"USERPROFILE");
+  if (home) SetEnvironmentVariableW(L"HOME", home);
+  free(home);
+}
+
+/*
+ * Puts the MSYS= lines of etc\git-bash.config in front of MSYS, as Git's launcher does, which reads both in
+ * the ANSI code page.
+ */
+static void read_config(const wchar_t *root) {
+  wchar_t *path = join(root, L"\\etc\\git-bash.config");
+  FILE *file = _wfopen(path, L"rt");
+  free(path);
+  if (!file) return;
+  char line[1024];
+  while (fgets(line, sizeof line, file)) {
+    size_t length = strlen(line);
+    if (length && line[length - 1] == '\n' && --length && line[length - 1] == '\r') length--;
+    line[length] = 0;
+    if (strncmp(line, "MSYS=", 5) != 0) continue;
+    DWORD size = GetEnvironmentVariableA("MSYS", NULL, 0);
+    if (!size) {
+      SetEnvironmentVariableA("MSYS", line + 5);
+      continue;
+    }
+    char *combined = alloc(length - 5 + 1 + size);
+    strcpy(combined, line + 5);
+    combined[length - 5] = ' ';
+    combined[length - 5 + 1] = 0;
+    GetEnvironmentVariableA("MSYS", combined + length - 5 + 1, size);
+    SetEnvironmentVariableA("MSYS", combined);
+    free(combined);
+  }
+  fclose(file);
+}
+
+/*
+ * When bash is usr\bin\bash.exe of a Git for Windows installation, sets up the environment the way Git's
+ * launcher bin\bash.exe does before starting it (setup_environment and maybe_read_config in
+ * git-for-windows/MINGW-packages mingw-w64-git/git-wrapper.c). Any other file gets the environment as it is.
+ */
+static void prepare_real_bash(const wchar_t *bash, const BY_HANDLE_FILE_INFORMATION *id) {
+  /* Where Git keeps its own programs. ucrt64 comes first: newer Git keeps mingw64 beside it for compatibility. */
+  static const struct { const wchar_t *bin, *msystem; } systems[] = {
+    {L"\\ucrt64\\bin", L"UCRT64"}, {L"\\clangarm64\\bin", L"CLANGARM64"},
+    {L"\\mingw64\\bin", L"MINGW64"}, {L"\\mingw32\\bin", L"MINGW32"},
+  };
+  wchar_t *root = final_path(bash);
+  if (!root) return;
+  int found = parent(root) && parent(root) && parent(root) && is_git_for_windows(root);
+  if (found) {
+    wchar_t *real = join(root, L"\\usr\\bin\\bash.exe");
+    BY_HANDLE_FILE_INFORMATION real_id;
+    found = file_id(real, &real_id) && same_file(&real_id, id);
+    free(real);
+  }
+  size_t system = 0;
+  while (found && system < sizeof systems / sizeof *systems && !has_git(root, systems[system].bin)) system++;
+  if (!found || system == sizeof systems / sizeof *systems) {
+    free(root);
+    return;
+  }
+
+  wchar_t *exepath = join(root, L"\\bin");
+  SetEnvironmentVariableW(L"EXEPATH", exepath);
+  free(exepath);
+  SetEnvironmentVariableW(L"MSYSTEM", systems[system].msystem);
+  if (!GetEnvironmentVariableW(L"PLINK_PROTOCOL", NULL, 0)) SetEnvironmentVariableW(L"PLINK_PROTOCOL", L"ssh");
+  set_home();
+
+  /* Like the launcher, no separator goes between HOME and bin when HOME already ends in one. */
+  wchar_t *home = variable(L"HOME"), *path = variable(L"PATH");
+  size_t home_length = home ? wcslen(home) : 0;
+  const wchar_t *home_bin = home_length && home[home_length - 1] == L'\\' ? L"bin;" : L"\\bin;";
+  wchar_t *value = concat(root, systems[system].bin, L";", root, L"\\usr\\bin;", home ? home : L"", home_bin,
+                          path ? path : L"", NULL);
+  SetEnvironmentVariableW(L"PATH", value);
+  free(value);
+  free(path);
+  free(home);
+
+  read_config(root);
+  free(root);
+}
+
+/*
+ * The Git Bash every call is forwarded to: Git's launcher, or whatever GITBASH_SHIM_TARGET names. Exits with
+ * a message when there is none.
+ */
 static wchar_t *find_bash(void) {
   BY_HANDLE_FILE_INFORMATION self, id;
   wchar_t *own = alloc(PATH_CHARS * sizeof *own);
@@ -214,6 +388,7 @@ static wchar_t *find_bash(void) {
       exit(die(L"gitbash-shim: %ls is not a file: %ls\n", TARGET_VAR, bash));
     if (same_file(&id, &self))
       exit(die(L"gitbash-shim: %ls points to the shim itself; set it to Git's bin\\bash.exe\n", TARGET_VAR));
+    prepare_real_bash(bash, &id);
     return bash;
   }
 

@@ -64,25 +64,93 @@ refused("that is a folder", dir, "is not a file")
 refused("that is relative", "bin\\bash.exe", "must be an absolute path")
 refused("pointing to the shim", shim, "points to the shim itself")
 
-for (const msys of [undefined, "noglob", "winsymlinks:nativestrict noglob"]) {
-  const runEnv = msys ? { ...env, MSYS: msys } : env
-  for (const [name, cmd] of Object.entries(cases)) {
-    const file = path.join(dir, `${name}.sh`)
-    writeFileSync(file, cmd)
-    const expected = spawnSync(gitbash, [file], { cwd: dir, env, encoding: "utf8" })
-    const actual = spawnSync(shim, ["-c", cmd], { cwd: dir, env: runEnv, encoding: "utf8" })
-    const a = actual.stdout + actual.stderr
-    const e = expected.stdout + expected.stderr
-    const label = `${name} [MSYS=${msys ?? "unset"}]`
-    check(label, a === e && actual.status === expected.status, a === e ? "" : `\n  expected: ${JSON.stringify(e)}\n  actual:   ${JSON.stringify(a)}`)
+// The real bash behind Git's launcher, for which the shim sets up the environment itself.
+const gitRoot = path.dirname(path.dirname(gitbash))
+const realbash = path.join(gitRoot, "usr", "bin", "bash.exe")
+// The environment of a plain Windows program. Without removing what Git Bash adds, the values checked below
+// would come from the shell running the tests rather than from the shim.
+const plain = Object.fromEntries(Object.entries(env).filter(([name]) => !/^(msystem|home|plink_protocol|exepath)$/i.test(name)))
+const pathName = Object.keys(plain).find((name) => name.toLowerCase() === "path")
+const inGit = (dir) => (path.resolve(dir) + "\\").toLowerCase().startsWith(gitRoot.toLowerCase() + "\\")
+const homeBin = path.join(process.env.USERPROFILE, "bin")
+plain[pathName] = plain[pathName].split(";").filter((dir) => dir && !inGit(dir) && !same(path.resolve(dir), homeBin)).join(";")
+const toReal = { ...plain, GITBASH_SHIM_TARGET: realbash }
+
+const probe = `printf '%s\\n' "$MSYSTEM" "$PATH" "$HOME" "$PLINK_PROTOCOL" "$EXEPATH"; for c in git cat sed ssh curl; do type -P "$c" || echo "missing $c"; done`
+writeFileSync(path.join(dir, "probe.sh"), probe)
+const sameEnvironment = (name, callerEnv, target = realbash) => {
+  const expected = spawnSync(gitbash, [path.join(dir, "probe.sh")], { env: callerEnv, encoding: "utf8" })
+  const actual = spawnSync(shim, ["-c", probe], { env: { ...callerEnv, GITBASH_SHIM_TARGET: target }, encoding: "utf8", timeout: 30000 })
+  const ok = expected.status === 0 && !/^missing /m.test(expected.stdout) && actual.status === 0 && actual.stdout === expected.stdout
+  check(name, ok, ok ? "" : `\n  launcher: ${JSON.stringify(expected.stdout + expected.stderr)}\n  shim:     ${JSON.stringify(actual.stdout + actual.stderr)}`)
+}
+sameEnvironment("usr\\bin\\bash.exe gets the launcher's environment", plain)
+sameEnvironment("usr\\bin\\bash.exe gets the launcher's environment [MSYSTEM=MSYS]", { ...plain, MSYSTEM: "MSYS" })
+// Set up twice, PATH would hold Git's folders twice.
+sameEnvironment("bin\\bash.exe gets its environment from the launcher alone", plain, gitbash)
+
+// A Git for Windows installation reduced to what bash needs to start, with the parts this machine's Git may lack.
+const fake = path.join(dir, "Git")
+const fakeBash = path.join(fake, "usr", "bin", "bash.exe")
+for (const sub of ["usr/bin", "ucrt64/bin", "mingw64/bin", "etc", "tmp"]) mkdirSync(path.join(fake, sub), { recursive: true })
+for (const file of ["bash.exe", "msys-2.0.dll"]) copyFileSync(path.join(gitRoot, "usr", "bin", file), path.join(fake, "usr", "bin", file))
+writeFileSync(path.join(fake, "git-bash.exe"), "")
+writeFileSync(path.join(fake, "etc", "git-bash.config"), "MSYS=winsymlinks:native\r\n# MSYS=ignored\r\nMSYS=winsymlinks:lnk\r\n")
+// A bash outside any Git for Windows installation, whose environment the shim leaves alone.
+const other = path.join(dir, "other")
+for (const sub of ["usr/bin", "mingw64/bin", "tmp"]) mkdirSync(path.join(other, sub), { recursive: true })
+for (const file of ["bash.exe", "msys-2.0.dll"]) copyFileSync(path.join(gitRoot, "usr", "bin", file), path.join(other, "usr", "bin", file))
+const fakeRun = (target, extra = {}) => {
+  const run = spawnSync(shim, ["-c", `printf '%s|' "\${MSYSTEM-unset}" "\${EXEPATH-unset}" "\${PLINK_PROTOCOL-unset}" "\${MSYS-unset}"`], {
+    env: { ...plain, GITBASH_SHIM_TARGET: target, ...extra },
+    encoding: "utf8",
+    timeout: 30000,
+  })
+  return run.stdout + run.stderr
+}
+const fakeExe = path.join(fake, "bin")
+writeFileSync(path.join(fake, "mingw64", "bin", "git.exe"), "")
+const leftover = fakeRun(fakeBash)
+check("a ucrt64 folder without git.exe is passed over", leftover.startsWith("MINGW64|"), JSON.stringify(leftover))
+writeFileSync(path.join(fake, "ucrt64", "bin", "git.exe"), "")
+const configured = (name, extra, msys) => {
+  const out = fakeRun(fakeBash, extra)
+  check(name, same(out, `UCRT64|${fakeExe}|ssh|${msys}|`), JSON.stringify(out))
+}
+configured("ucrt64 before mingw64, git-bash.config read", {}, "winsymlinks:lnk winsymlinks:native")
+configured("git-bash.config goes in front of the caller's MSYS", { MSYS: "noglob" }, "winsymlinks:lnk winsymlinks:native noglob")
+const untouched = fakeRun(path.join(other, "usr", "bin", "bash.exe"))
+check("a bash outside Git for Windows gets the environment as it is", untouched === "unset|unset|unset|unset|", JSON.stringify(untouched))
+
+const targets = [
+  ["", env],
+  [" usr\\bin\\bash.exe", toReal],
+]
+for (const [suffix, baseEnv] of targets) {
+  for (const msys of [undefined, "noglob", "winsymlinks:nativestrict noglob"]) {
+    const runEnv = msys ? { ...baseEnv, MSYS: msys } : baseEnv
+    for (const [name, cmd] of Object.entries(cases)) {
+      const file = path.join(dir, `${name}.sh`)
+      writeFileSync(file, cmd)
+      // The launcher gets the same caller's environment as the shim, so that both work out the same HOME.
+      const expected = spawnSync(gitbash, [file], { cwd: dir, env: suffix ? plain : env, encoding: "utf8" })
+      const actual = spawnSync(shim, ["-c", cmd], { cwd: dir, env: runEnv, encoding: "utf8" })
+      const a = actual.stdout + actual.stderr
+      const e = expected.stdout + expected.stderr
+      const label = `${name} [MSYS=${msys ?? "unset"}]${suffix}`
+      check(label, a === e && actual.status === expected.status, a === e ? "" : `\n  expected: ${JSON.stringify(e)}\n  actual:   ${JSON.stringify(a)}`)
+    }
   }
 }
 
 const exit = spawnSync(shim, ["-c", "exit 7"], { env })
 check("exit code", exit.status === 7, `status=${exit.status}`)
 
-const leak = spawnSync(shim, ["-c", "env | grep -c GITBASH_SHIM_SCRIPT; bash -c 'echo ${GITBASH_SHIM_SCRIPT-unset}'"], { env, encoding: "utf8" })
-check("no env leak", leak.stdout === "0\nunset\n", JSON.stringify(leak.stdout))
+const leakCommand = "echo ${GITBASH_SHIM_SCRIPT-unset}; env | grep -c GITBASH_SHIM_SCRIPT; bash -c 'echo ${GITBASH_SHIM_SCRIPT-unset}'"
+for (const [suffix, baseEnv] of targets) {
+  const leak = spawnSync(shim, ["-c", leakCommand], { env: baseEnv, encoding: "utf8" })
+  check(`command cannot see its own text${suffix}`, leak.stdout === "unset\n0\nunset\n", JSON.stringify(leak.stdout))
+}
 
 // cmd and PowerShell encode redirected output with the console code page, which the shim sets to UTF-8.
 const native = spawnSync(shim, ["-c", `cmd //c 'echo 中文' && powershell -NoProfile -c "Write-Output '中文'"`], { env, encoding: "utf8" })

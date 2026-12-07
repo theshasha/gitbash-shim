@@ -21,13 +21,16 @@ Reported in git-for-windows/git [#6517](https://github.com/git-for-windows/git/i
 ## How it works
 
 ```
-tool    --  bash.exe -c <command>  -->  gitbash-shim (bash.exe)
-shim    --  <command> in the environment variable GITBASH_SHIM_SCRIPT,
-            a fixed runner on the command line  -->  Git's bin\bash.exe
-bash    --  runs eval "$GITBASH_SHIM_SCRIPT"
+tool      --  bash.exe -c <command>  -->  gitbash-shim (bash.exe)
+shim      --  <command> in the environment variable GITBASH_SHIM_SCRIPT,
+              a fixed runner on the command line  -->  Git's launcher, bin\bash.exe
+launcher  --  sets up the environment  -->  the real bash, usr\bin\bash.exe
+bash      --  takes the command out of the variable, removes the variable, runs the command
 ```
 
-The shim is a native program, so it reads its arguments exactly as the tool wrote them. It passes the `-c` command to bash through an environment variable, which the MSYS2 runtime does not reparse; the command line only carries a short fixed runner that evaluates the variable and removes it from the environment of the commands it starts. Any other arguments are re-quoted in the form MSYS2 decodes without loss. It starts Git's `bin\bash.exe`, the launcher that sets `MSYSTEM` and `PATH` before starting bash.
+The shim is a native program, so it reads its arguments exactly as the tool wrote them. It passes the `-c` command to bash through an environment variable, which the MSYS2 runtime does not reparse; the command line only carries a short fixed runner that removes the variable before the command runs, so neither the command nor the programs it starts can read it. Any other arguments are re-quoted in the form MSYS2 decodes without loss.
+
+Git's `bin\bash.exe` is a launcher: it sets `MSYSTEM`, `PATH`, `HOME` and other environment variables, then starts the real bash. Without that step `cat` and `sed` are not found, and `git`, `ssh` and `curl` resolve to other programs. The shim starts the launcher by default; it can also start the real bash directly and set up the environment itself, see "Finding Git Bash" below.
 
 It also:
 
@@ -56,7 +59,9 @@ A folder from steps 2 to 6 only counts as Git for Windows when it holds `bin\bas
 gitbash-shim: Git Bash not found; set GITBASH_SHIM_TARGET to the full path of Git's bin\bash.exe
 ```
 
-`GITBASH_SHIM_TARGET` must be an absolute path to Git's `bin\bash.exe`; the three-file check is skipped for it. If it is set but not absolute, does not exist, or points at the shim itself, the shim exits with 127 and an error instead of searching on, so a mistake in it doesn't go unnoticed. An empty value counts as unset.
+`GITBASH_SHIM_TARGET` must be an absolute path; the three-file check is skipped for it. It usually points at Git's `bin\bash.exe`. It can also point at the same Git's `usr\bin\bash.exe`, which starts one program less per command. How much time that saves depends on the machine: usually some ten milliseconds, more where security software is strict. The shim then sees that the file is inside a Git for Windows installation and sets up the environment the way the launcher does, including the `MSYS=` settings in `etc\git-bash.config`, so bash gets the same environment as through the launcher. Any other file is started as it is, with the environment unchanged.
+
+If it is set but not absolute, does not exist, or points at the shim itself, the shim exits with 127 and an error instead of searching on, so a mistake in it doesn't go unnoticed. An empty value counts as unset.
 
 ## What changes for you
 
@@ -67,7 +72,7 @@ Commands now reach bash as written, so anything that was written to make up for 
 - Carriage returns in a command are still lost: bash drops them itself, however the command arrives.
 - The tool still starts the shim through a Windows command line, which holds at most 32,767 characters, command included.
 - With `MSYS=noglob` set, the `-c` command still arrives intact, but other arguments may not.
-- `GITBASH_SHIM_TARGET` accepts any file, but only Git for Windows' `bin\bash.exe` has been tested.
+- `GITBASH_SHIM_TARGET` accepts any file, but only Git for Windows' `bin\bash.exe` and `usr\bin\bash.exe` have been tested.
 
 ## Other approaches
 

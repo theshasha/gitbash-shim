@@ -21,13 +21,16 @@ Node、Bun、Python 这类原生程序按 Microsoft C 运行库的规则给参�
 ## 原理
 
 ```
-工具   --  bash.exe -c <命令>  -->  gitbash-shim（bash.exe）
-shim   --  <命令> 放进环境变量 GITBASH_SHIM_SCRIPT，
-           命令行上只写一段固定的启动脚本  -->  Git 的 bin\bash.exe
-bash   --  执行 eval "$GITBASH_SHIM_SCRIPT"
+工具     --  bash.exe -c <命令>  -->  gitbash-shim（bash.exe）
+shim     --  <命令> 放进环境变量 GITBASH_SHIM_SCRIPT，
+             命令行上只写一段固定的启动脚本  -->  Git 的启动器 bin\bash.exe
+启动器   --  准备好环境  -->  真正的 bash，usr\bin\bash.exe
+bash     --  取出变量里的命令，删掉变量，再执行命令
 ```
 
-shim 是原生程序，拿到的参数和工具写的一字不差。它把 `-c` 的命令通过环境变量交给 bash，MSYS2 运行时不会重新解析环境变量；命令行上只有一小段固定的启动脚本，负责执行这个变量，并把它从后续命令的环境里去掉。其余参数按 MSYS2 能无损还原的格式重新加引号。它启动的是 Git 的 `bin\bash.exe`，也就是先设好 `MSYSTEM` 和 `PATH` 再启动 bash 的那个包装程序。
+shim 是原生程序，拿到的参数和工具写的一字不差。它把 `-c` 的命令通过环境变量交给 bash，MSYS2 运行时不会重新解析环境变量；命令行上只有一小段固定的启动脚本，它在执行命令前删掉这个变量，所以命令本身和它启动的程序都读不到它。其余参数按 MSYS2 能无损还原的格式重新加引号。
+
+Git 的 `bin\bash.exe` 是个启动器：它先设好 `MSYSTEM`、`PATH`、`HOME` 等环境变量，再启动真正的 bash。不经过这一步，`cat`、`sed` 找不到，`git`、`ssh`、`curl` 会换成别的程序。shim 默认启动这个启动器，也可以设成直接启动真正的 bash，由 shim 准备环境，见下面“查找 Git Bash”。
 
 另外它还会：
 
@@ -56,7 +59,9 @@ shim 按下面的顺序找，用第一个合格的：
 gitbash-shim: Git Bash not found; set GITBASH_SHIM_TARGET to the full path of Git's bin\bash.exe
 ```
 
-`GITBASH_SHIM_TARGET` 必须是指向 Git 的 `bin\bash.exe` 的绝对路径，这一项不做上面三个文件的检查。设了但不是绝对路径、文件不存在、或者指向 shim 自己时，shim 直接报错并以 127 退出，不再往下找，免得设错了也没人发现。设成空值等于没设。
+`GITBASH_SHIM_TARGET` 要写绝对路径，这一项不做上面三个文件的检查。通常指向 Git 的 `bin\bash.exe`。也可以指向同一个 Git 的 `usr\bin\bash.exe`，这样每条命令少启动一个程序，省下的时间看机器，一般十几毫秒，安全软件管得严的机器上更明显。这时 shim 认出它在 Git for Windows 的安装目录里，会照启动器的做法准备好环境，包括读取 `etc\git-bash.config` 里的 `MSYS=` 设置，bash 拿到的环境和经启动器启动时一样。指向其他文件时，shim 原样启动它，不改动环境变量。
+
+设了但不是绝对路径、文件不存在、或者指向 shim 自己时，shim 直接报错并以 127 退出，不再往下找，免得设错了也没人发现。设成空值等于没设。
 
 ## 换上以后会有什么不同
 
@@ -67,7 +72,7 @@ gitbash-shim: Git Bash not found; set GITBASH_SHIM_TARGET to the full path of Gi
 - 命令里的回车符（CR）仍会丢失：不管命令怎么送进去，bash 自己都会丢掉它。
 - 工具启动 shim 时仍然走 Windows 命令行，连同命令在内最多 32,767 个字符。
 - 设了 `MSYS=noglob` 时，`-c` 的命令仍能完整到达，其他参数则不一定。
-- `GITBASH_SHIM_TARGET` 可以指向任何文件，但只用 Git for Windows 的 `bin\bash.exe` 测试过。
+- `GITBASH_SHIM_TARGET` 可以指向任何文件，但只用 Git for Windows 的 `bin\bash.exe` 和 `usr\bin\bash.exe` 测试过。
 
 ## 其他做法
 
